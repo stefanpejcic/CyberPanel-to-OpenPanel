@@ -50,6 +50,13 @@ cleanup() {
     rm -rf "$backup_dir"
 }
 
+# OpenAdmin sends the values in quotes
+strip_quotes() {
+    local str="$1"
+    str="${str%[\"\']}"
+    echo "${str#[\"\']}"
+}
+
 define_data_and_log(){
     local backup_location=""
     plan_name=""
@@ -57,10 +64,10 @@ define_data_and_log(){
 
     for arg in "$@"; do
         case $arg in
-            --backup-location=*) backup_location="${arg#*=}" ;;
-            --plan-name=*)       plan_name="${arg#*=}" ;;
+            --backup-location=*) backup_location=$(strip_quotes "${arg#*=}") ;;
+            --plan-name=*)       plan_name=$(strip_quotes "${arg#*=}") ;;
             --dry-run)           DRY_RUN=true ;;
-            --post-hook=*)       post_hook="${arg#*=}" ;;
+            --post-hook=*)       post_hook=$(strip_quotes "${arg#*=}") ;;
 			--reseller=*)        reseller=$(strip_quotes "${arg#*=}") ;;
             *)                   usage ;;
         esac
@@ -84,10 +91,10 @@ command_exists() {
 install_dependencies() {
     log "Checking and installing dependencies..."
     install_needed=false
-    commands=(jq)
+    commands=(jq rsync)
 
-    [[ "$backup_file" == *.zip ]] && commands+=(unzip)
-    [[ "$backup_file" == *.tar || "$backup_file" == *.tar.gz || "$backup_file" == *.tgz || "$backup_file" == *.gz ]] && commands+=(tar pigz)
+    [[ "$backup_filename" == *.zip ]] && commands+=(unzip)
+    [[ "$backup_filename" == *.tar || "$backup_filename" == *.tar.gz || "$backup_filename" == *.tgz || "$backup_filename" == *.gz ]] && commands+=(tar pigz)
 
     for cmd in "${commands[@]}"; do
         command_exists "$cmd" || { install_needed=true; break; }
@@ -128,6 +135,35 @@ validate_plan_exists(){
 	opencli plan-list --json | grep -qw "$plan_name" || { log "FATAL ERROR: Plan name '$plan_name' does not exist."; exit 1; }
 }
 
+# the backup comes from a customer: a link outside public_html/ would make root read or write any file on this server
+remove_unsafe_entries() {
+    local removed
+    if [ -L "$real_backup_files_path/public_html" ] || [ ! -d "$real_backup_files_path/public_html" ]; then
+        log "FATAL ERROR: There is no public_html folder in the backup."
+        exit 1
+    fi
+    removed=$(find "$backup_dir" -path "$real_backup_files_path/public_html" -prune -o ! -type f ! -type d -print -exec rm -f {} + | wc -l)
+    find "$backup_dir" \( -type b -o -type c -o -type p -o -type s \) -delete
+    find "$backup_dir" -type f -perm /6000 -exec chmod a-s {} +
+    [ "$removed" -eq 0 ] || log "WARNING: Removed $removed link(s) and special file(s) from the backup."
+}
+
+valid_domain() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
+}
+
+owns_domain() {
+    [ "$(opencli domains-whoowns "$1" 2>/dev/null | awk -F': ' '{print $2}')" = "$cyberpanel_username" ]
+}
+
+# databases are imported inside the account's own container, a dump can carry client commands like "system" and they would run here as root
+user_podman() {
+    CONTAINER_HOST=unix:///hostfs/run/user/$(id -u "$cyberpanel_username")/podman/podman.sock podman "$@"
+}
+user_mysql() {
+    user_podman exec -i "$mysql_type" sh -c 'exec "$(command -v mariadb || command -v mysql)" -uroot "$@"' sh "$@"
+}
+
 # END HELPER FUNCTIONS
 # ======================================================================
 
@@ -154,6 +190,73 @@ check_if_valid_cp_backup() {
     esac
 
     EXTRACTED_SIZE=$((ARCHIVE_SIZE * multiplier))
+}
+
+# ======================================================================
+# DECOMPRESS GZIPPED ARCHIVES ONCE, REUSED FOR BOTH VALIDATION AND EXTRACTION
+# (avoids paying the gzip decompression cost twice on large backups)
+prepare_extraction_source() {
+    local backup_location="$1"
+
+    if [ "$extraction_command" = "tar -xzf" ]; then
+        raw_tar_file="${backup_dir}/.raw_extract.tar"
+        log "Decompressing archive once to reuse for validation and extraction"
+        # the size in the archive can be wrong, and the same data is unpacked next to it once more
+        local limit=$(( AVAILABLE_TMP / 2 ))
+        pigz -dc -- "$backup_location" 2>>"$LOG_FILE" | head -c "$((limit + 1))" > "$raw_tar_file"
+        local pigz_status=${PIPESTATUS[0]}
+        if [ "$(stat -c %s "$raw_tar_file")" -gt "$limit" ]; then
+            log "FATAL ERROR: Not enough disk space, the extracted backup is bigger than $((limit / 1048576)) MB."
+            exit 1
+        fi
+        if [ "$pigz_status" -ne 0 ]; then
+            log "FATAL ERROR: Failed to decompress backup archive."
+            exit 1
+        fi
+        extraction_source="$raw_tar_file"
+    else
+        raw_tar_file=""
+        extraction_source="$backup_location"
+    fi
+}
+
+# ======================================================================
+# VALIDATE ARCHIVE ENTRIES DO NOT ESCAPE THE EXTRACTION DIRECTORY (ZIP SLIP)
+validate_archive_paths() {
+    local entries
+    local entry
+
+    if [ "$extraction_command" = "unzip" ]; then
+        if [ "$(unzip -Zt -- "$extraction_source" 2>/dev/null | awk '{print $3 + 0}')" -gt "$AVAILABLE_TMP" ]; then
+            log "FATAL ERROR: Not enough disk space for the extracted backup."
+            exit 1
+        fi
+        entries=$(unzip -Z1 -- "$extraction_source" 2>>"$LOG_FILE")
+    else
+        entries=$(tar -tf "$extraction_source" 2>>"$LOG_FILE")
+    fi
+
+    if [ -z "$entries" ]; then
+        log "FATAL ERROR: Unable to list archive contents for validation."
+        exit 1
+    fi
+
+    while IFS= read -r entry; do
+        [ -z "$entry" ] && continue
+        if [[ "$entry" == /* ]]; then
+            log "FATAL ERROR: Unsafe absolute path in archive entry: $entry"
+            log "Aborting import - this backup may be malicious (Zip Slip)."
+            exit 1
+        fi
+        IFS='/' read -ra path_parts <<< "$entry"
+        for part in "${path_parts[@]}"; do
+            if [ "$part" = ".." ]; then
+                log "FATAL ERROR: Unsafe path traversal detected in archive entry: $entry"
+                log "Aborting import - this backup may be malicious (Zip Slip)."
+                exit 1
+            fi
+        done
+    done <<< "$entries"
 }
 
 # ======================================================================
@@ -190,17 +293,20 @@ extract_cyberpanel_backup() {
     mkdir -p "$backup_dir"
 
     if [ "$extraction_command" = "unzip" ]; then
-        $extraction_command "$backup_location" -d "$backup_dir"
-    elif [ "$extraction_command" = "tar -xzf" ]; then
-        backup_size=$(stat -c %s "${backup_location}")
-        zero_one_percent=$((backup_size / 1000000))
-        tar --use-compress-program=pigz --checkpoint="$zero_one_percent" --checkpoint-action=dot -xf "$backup_location" -C "$backup_dir" 
+        unzip -q "$extraction_source" -d "$backup_dir"
     else
-        $extraction_command "$backup_location" -C "$backup_dir"
+        tar -xf "$extraction_source" -C "$backup_dir" 2>>"$LOG_FILE"
     fi
-    
+
     if [ $? -eq 0 ]; then
         log "Backup extracted successfully."
+        [ -n "$raw_tar_file" ] && rm -f "$raw_tar_file"
+        # CyberPanel packs the files without a top folder, older backups have one
+        real_backup_files_path=$(find "$backup_dir" -maxdepth 2 -name meta.xml -type f -printf '%h\n' | head -n 1)
+        if [ -z "$real_backup_files_path" ]; then
+            log "FATAL ERROR: meta.xml not found, this is not a CyberPanel backup."
+            exit 1
+        fi
         log "Extracted backup folder: $real_backup_files_path"
     else
         log "FATAL ERROR: Backup extraction failed."
@@ -209,10 +315,8 @@ extract_cyberpanel_backup() {
     fi
 }
 
-get_mysql_type_cnf_and_socket() {
+get_mysql_type() {
     mysql_type=$(grep '^MYSQL_TYPE=' /home/$cyberpanel_username/.env | cut -d '=' -f2 | tr -d '"')
-	mysql_socket="/home/$cyberpanel_username/sockets/mysqld/mysqld.sock"
-	mysql_cnf="/home/$cyberpanel_username/my.cnf"
 }
 
 reload_user_quotas() {
@@ -232,33 +336,32 @@ parse_metadata() {
 
     META_FILE="${real_backup_files_path}/meta.xml"
 
-    if [ ! -f "$META_FILE" ]; then
-        log "WARNING: meta.xml file $META_FILE not found. Using default values."
-        main_domain=""
-        cyberpanel_email=""
-        php_version="inherit"
-		db_count=0
-		email_count=0
-		domains_count=0
-    else
+    get_xml_value() {
+        local tag="$1"
+        grep -oPm1 "(?<=<$tag>)[^<]+" "$META_FILE"
+    }
 
-        get_xml_value() {
-            local tag="$1"
-            grep -oPm1 "(?<=<$tag>)[^<]+" "$META_FILE"
-        }
-		
-		cyberpanel_username=$(get_xml_value "userName")
-        main_domain=$(get_xml_value "masterDomain")
-        cyberpanel_email=$(get_xml_value "email")
-		php_version=$(get_xml_value "phpSelection")
-		hashed_password=$(get_xml_value "userPassword")
-		php_version="${php_version#PHP }"
-		db_count=$(grep -o "<dbName>" "$META_FILE" | wc -l)
-		email_count=$(grep -o "<emailAccount>" "$META_FILE" | wc -l)
-		domains_count=$(grep -o "<path>" "$META_FILE" | wc -l)
+    cyberpanel_username=$(get_xml_value "userName")
+    main_domain=$(get_xml_value "masterDomain")
+    cyberpanel_email=$(get_xml_value "email")
+    php_version=$(get_xml_value "phpSelection")
+    php_version="${php_version#PHP }"
+    db_count=$(grep -o "<dbName>" "$META_FILE" | wc -l)
+    email_count=$(grep -o "<emailAccount>" "$META_FILE" | wc -l)
+    domains_count=$(grep -o "<path>" "$META_FILE" | wc -l)
+
+    # these go into paths and commands
+    if [[ ! "$cyberpanel_username" =~ ^[A-Za-z][A-Za-z0-9]*$ ]]; then
+        log "FATAL ERROR: Username '$cyberpanel_username' has to start with a letter and contain only letters and numbers."
+        exit 1
     fi
+    if ! valid_domain "$main_domain"; then
+        log "FATAL ERROR: '$main_domain' is not a valid domain name."
+        exit 1
+    fi
+    [[ "$cyberpanel_email" =~ ^[A-Za-z0-9._%+][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+$ ]] || cyberpanel_email=""
+    [[ "$php_version" =~ ^[0-9]+\.[0-9]+$ ]] || php_version=""
 
-    main_domain="${main_domain:-Not found}"
     cyberpanel_email="${cyberpanel_email:-admin@$main_domain}"
     php_version="${php_version:-inherit}"
 	db_count="${db_count:-0}"
@@ -319,19 +422,7 @@ create_new_user() {
     done <<< "$create_user_command"
 
     if echo "$create_user_command" | grep -q "Successfully added user"; then
-        if [ -f "$shadow_file" ]; then
-            . /usr/local/opencli/db.sh
-            
-            safe_hashed_password=$(printf "%s" "$hashed_password" | sed "s/'/''/g")
-            safe_username=$(printf "%s" "$username" | sed "s/'/''/g")
-            mysql_query="UPDATE users SET password='$safe_hashed_password' WHERE username='$safe_username';"
-            mysql --defaults-extra-file="$config_file" -D "$mysql_database" -e "$mysql_query"
-            if [ $? -eq 0 ]; then
-                echo "Imported SHA-256 crypt password hash from CyberPanel (will be automatically converted to pbkdf2:sha256 on first user login)"
-            else
-                echo "Failed to import SHA-256 crypt password hash from CyberPanel"
-            fi
-        fi       
+        log "WARNING: CyberPanel passwords can't be imported, the account has a random password. Set a new one: opencli user-password $username <new_password>"
     else
         log "FATAL ERROR: User addition failed. Response did not contain the expected success message."
         exit 1
@@ -421,6 +512,11 @@ restore_mysql() {
 	done < "$META_FILE"
 	
 
+	# CyberPanel can be set to compress the dumps
+	for sql_file in "$real_backup_files_path"/*.sql.gz; do
+		[ -f "$sql_file" ] && pigz -dc -- "$sql_file" | head -c "$((AVAILABLE_TMP / 2))" > "${sql_file%.gz}"
+	done
+
 	if compgen -G "$real_backup_files_path/*.sql" > /dev/null; then
 
 		# STEP 1: Start MySQL container
@@ -435,11 +531,12 @@ restore_mysql() {
 		local max_wait=300
         log "Waiting for MySQL service to start... (max ${max_wait}s)"
         waited=0
-        while ! mysql --defaults-file="$mysql_cnf" --socket="$mysql_socket" --execute="SELECT 1;" >/dev/null 2>&1; do
+        # on first start the image runs a temporary server with skip_networking, so wait for the real one
+        while [ "$(user_mysql -N -B --execute="SELECT @@skip_networking;" 2>/dev/null </dev/null)" != "0" ]; do
             sleep 2
             waited=$((waited + 2))
             if [ "$waited" -ge "$max_wait" ]; then
-                log "ERROR: $mysql_type did not become ready after $max_wait seconds"
+                log "FATAL ERROR: $mysql_type did not become ready after $max_wait seconds"
                 exit 1
             fi
         done
@@ -453,13 +550,17 @@ restore_mysql() {
 
 			for db_name in "${databases_array[@]}"; do
                 log "Creating database: $db_name (${current_db}/${total_databases})"
-				mysql --defaults-file="$mysql_cnf" --socket="$mysql_socket" --execute="CREATE DATABASE IF NOT EXISTS \`$db_name\`;"
+				if [[ ! "$db_name" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+					log "WARNING: Skipping database '$db_name', its name can't be used here"
+					continue
+				fi
+				user_mysql </dev/null --execute="CREATE DATABASE IF NOT EXISTS \`$db_name\`;"
 
 			    sql_file="${real_backup_files_path}/${db_name}.sql"
 			    if [[ -f "$sql_file" ]]; then
 			        log "Importing tables for database: $db_name"
 					[ "$mysql_type" = "mysql" ] && apply_sandbox_workaround "$db_name.sql"
-					mysql --defaults-file="$mysql_cnf" --socket="$mysql_socket" "$db_name" < "${real_backup_files_path}/$db_name.sql" && echo "Database: $db_name - Import tables OK" || echo "Database: $db_name - Import tables FAILED"
+					user_mysql --database="$db_name" < "${real_backup_files_path}/$db_name.sql" && echo "Database: $db_name - Import tables OK" || echo "Database: $db_name - Import tables FAILED"
 	    		fi
 
 			    for key in "${!db_users_passwords[@]}"; do
@@ -477,7 +578,11 @@ restore_mysql() {
 			            host="${db_users_hosts[$key]}"
 			            password="${db_users_passwords[$key]}"
 			            log "Creating user '$user'@'%' with access to $db_name"
-						mysql --defaults-file="$mysql_cnf" --socket="$mysql_socket" --execute="CREATE USER IF NOT EXISTS '$user'@'%' IDENTIFIED WITH 'mysql_native_password' AS '$password'; GRANT ALL PRIVILEGES ON \`$db_name\`.* TO '$user'@'%'; FLUSH PRIVILEGES;" \
+						if [[ ! "$user" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ || ! "$password" =~ ^\*[0-9A-Fa-f]{40}$ ]]; then
+							log "WARNING: Skipping database user '$user', the name or password can't be used here"
+							continue
+						fi
+						user_mysql </dev/null --execute="CREATE USER IF NOT EXISTS '$user'@'%' IDENTIFIED WITH 'mysql_native_password' AS '$password'; GRANT ALL PRIVILEGES ON \`$db_name\`.* TO '$user'@'%'; FLUSH PRIVILEGES;" \
 						&& echo "User: $user - create OK" || echo "User: $user - create FAILED"
 			        fi
 			    done
@@ -500,33 +605,52 @@ restore_ssl() {
 
     dry_run "Would restore SSL certificates for user $username" && return
 
-    # TODO: edit to cover certs/ keys/ 
-    log "Restoring SSL certificates for user $username"
-    # apache_tls/ dir has LE certs, custom are in ssl/
-	if compgen -G "$real_backup_files_path/*.cert.pem" > /dev/null; then
-        dest_dir="/home/$username/docker-data/volumes/${username}_html_data/_data/"
-        for cert_file in "$real_backup_files_path"/*.cert.pem; do
-            local domain=$(basename "$cert_file" .cert.pem)
-            local key_file="$real_backup_files_path/$domain.privkey.pem"
-            local new_cert_file="$dest_dir/$domain.crt"
-            local new_key_file="$dest_dir/$domain.key"
-            if [ -f "$key_file" ]; then
-                cp "$key_file" "$new_key_file"
-                cp "$cert_file" "$new_cert_file"             
-                log "Installing SSL certificate for domain: $domain"
-                opencli domains-ssl "$domain" custom "/var/www/html/$domain.key" "/var/www/html/$domain.crt"
-				rm -rf "$new_cert_file" "$new_key_file"
-            else
-                log "SSL key file not found for domain: $domain"
-            fi
-        done
+    log "Restoring SSL certificates"
+    local data_dir="/home/$username/docker-data/volumes/${username}_html_data/_data"
+    local pem domain cert_file key_file issuer subject name output installed=0
+    for pem in "$real_backup_files_path"/*.cert.pem; do
+        [ -f "$pem" ] || continue
+        domain=$(basename "$pem" .cert.pem)
+        if ! owns_domain "$domain"; then
+            log "Skipping SSL for $domain: the domain wasn't added to this account"
+            continue
+        fi
+        # the one with the CA chain
+        [ -s "${pem%.cert.pem}.fullchain.pem" ] && pem="${pem%.cert.pem}.fullchain.pem"
 
-        nohup podman exec caddy caddy reload --config /etc/caddy/Caddyfile > /dev/null 2>&1 &
-        disown
+        cert_file=$(mktemp)
+        key_file=$(mktemp)
+        awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' "$pem" > "$cert_file"
+        awk '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/' "$real_backup_files_path/$domain.privkey.pem" > "$key_file" 2>/dev/null
+        issuer=$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null)
+        subject=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null)
 
-    else
-        log "No SSL certificates found to restore"
-    fi
+        # Caddy issues its own certificates, so only bring over ones it can't replace: valid, not self-signed, not from an automatic CA
+        if [ ! -s "$key_file" ] || [ -z "$issuer" ]; then
+            log "Skipping SSL for $domain: no certificate and key found for it"
+        elif ! openssl x509 -in "$cert_file" -noout -checkend 0 >/dev/null 2>&1; then
+            log "Skipping SSL for $domain: the certificate has expired, a new one will be issued automatically"
+        elif [ "${issuer#issuer=}" = "${subject#subject=}" ]; then
+            log "Skipping SSL for $domain: self-signed certificate, a new one will be issued automatically"
+        elif echo "$issuer" | grep -qiE "Let'?s Encrypt|ZeroSSL"; then
+            log "Skipping SSL for $domain: free certificate (${issuer#issuer=}), a new one will be issued automatically"
+        else
+            # domains-ssl only reads the files from the account's /var/www/html/
+            name=".cyberpanel-import-ssl-$domain"
+            install -m 600 -o "$username" -g "$username" "$cert_file" "$data_dir/$name.crt"
+            install -m 600 -o "$username" -g "$username" "$key_file" "$data_dir/$name.key"
+            log "Installing custom SSL certificate for $domain (${issuer#issuer=})"
+            output=$(opencli domains-ssl "$domain" custom "/var/www/html/$name.crt" "/var/www/html/$name.key" 2>&1)
+            while IFS= read -r line; do
+                log "$line"
+            done <<< "$output"
+            rm -f "$data_dir/$name.crt" "$data_dir/$name.key"
+            installed=$((installed + 1))
+        fi
+        rm -f "$cert_file" "$key_file"
+    done
+
+    log "Installed $installed custom SSL certificate(s)"
 }
 
 
@@ -546,22 +670,16 @@ restore_files() {
     dry_run "Would restore files from /home/$cyberpanel_username/public_html/ to html_data volume" && return
 
     du_needed_for_home=$(du -sh "$real_backup_files_path/public_html" | cut -f1)
-    log "Restoring public_html ($du_needed_for_home) to html_data volume"
-    #rm -rf "$real_backup_files_path/public_html/.trash"
-	WWW_DIR="/home/$cyberpanel_username/docker-data/volumes/${cyberpanel_username}_html_data/_data/"
-	mkdir -p "$WWW_DIR"	
-	shopt -s dotglob
-	mv "${real_backup_files_path}public_html/"* "$WWW_DIR"
-	shopt -u dotglob
-}
-
-# ======================================================================
-# PERMISSIONS
-fix_perms(){
-    local verbose="" #-v
-    log "Changing permissions for all files and folders in user home directory /home/$cyberpanel_username/"
-    dry_run "Would change permissions with command: find /home/$cyberpanel_username -print0 | xargs -0 chown $verbose $cyberpanel_username:$cyberpanel_username" && return
-	chown -R $cyberpanel_username:$cyberpanel_username /home/$cyberpanel_username    
+    log "Restoring files ($du_needed_for_home) to html_data volume"
+    local data_dir="/home/$cyberpanel_username/docker-data/volumes/${cyberpanel_username}_html_data/_data"
+    local target="$data_dir"
+    # newer backups have the whole home folder in public_html/, older ones only the website
+    grep -q "<BackupWholeDir>1<" "$META_FILE" || target="$data_dir/public_html"
+    mkdir -p "$target"
+    (shopt -s dotglob nullglob; mv -- "$real_backup_files_path"/public_html/* "$target"/) || rsync -a "$real_backup_files_path/public_html/" "$target/" || log "WARNING: Some files could not be restored"
+    # same permissions and owner user-add gives the volume
+    chmod -R g+w "$data_dir"
+    chown -R "$cyberpanel_username:$cyberpanel_username" "$data_dir"
 }
 
 # ======================================================================
@@ -625,8 +743,11 @@ restore_domains() {
             current_domain_count=$((current_domain_count + 1))
             if [[ $domain == \*.* ]]; then
                 log "WARNING: Skipping wildcard domain $domain"
+            elif ! valid_domain "$domain"; then
+                log "WARNING: Skipping domain '$domain', the name is not valid"
             else
-				if [ -n "$original_docroot" ]; then
+				[[ "$php" =~ ^[0-9]+\.[0-9]+$ ]] || php=""
+				if [[ "$original_docroot" =~ ^/home/"$main_domain"/[A-Za-z0-9._/-]*$ && "$original_docroot/" != *"/../"* ]]; then
 					docroot="${original_docroot#/home/$main_domain/}"
 					docroot="/var/www/html/$docroot"
 				else
@@ -684,10 +805,10 @@ run_custom_post_hook() {
 }
 
 create_tmp_dir_and_path() {
-    backup_filename="${backup_filename%.*}"
     backup_dir=$(mktemp -d /tmp/cyberpanel_import_XXXXXX)
+    # also when the import stops half-way
+    trap 'rm -rf "$backup_dir"' EXIT
     log "Created temporary directory: $backup_dir"
-    real_backup_files_path="${backup_dir}/${backup_filename%.*}"
 }
 
 success_message() {
@@ -728,9 +849,7 @@ Currently supported features:
 │    └─ MySQL databases and users
 ├─ PHP:
 │    └─ PHP versions per domain
-├─ FILES
-└─ ACCOUNT
-    └─ CyberPanel account password
+└─ FILES
 
 ***emails, crons, dns, ftp, nodejs/python, postgres are not yet supported***
 
@@ -786,19 +905,20 @@ main() {
     
     # STEP 2. EXTRACT
     create_tmp_dir_and_path                                                    # create /tmp/.. dir and set the path
+    prepare_extraction_source "$backup_location"                               # decompress once
+    validate_archive_paths                                                     # no paths out of the folder
     extract_cyberpanel_backup "$backup_location" "${backup_dir}"               # extract the archive
+    remove_unsafe_entries                                                      # no links out of the backup
     parse_metadata                                                             # get data and configurations
     check_if_user_exists                                                       # only after extract we have username!
 
     # STEP 3. IMPORT
-	restore_files                                                              # homedir
     create_new_user "$cyberpanel_username" "random" "$cyberpanel_email" "$plan_name"   # create user data and container
     setquota -u $cyberpanel_username 0 0 0 0 /                                     # set unlimited quota while we do import!
     #create_home_mountpoint                                                     # mount /var/www/html/ to /home/USERNAME 
-    get_mysql_type_cnf_and_socket                                              # mysql or mariadb, path to socket and my.cnf logins
-    fix_perms &                                                                 # fix permissions for all files
-    restore_php_version "$php_version" &                                        # php v needs to run before domains 
-	wait
+    get_mysql_type                                                             # mysql or mariadb
+    restore_files                                                              # homedir
+    restore_php_version "$php_version"                                         # php v needs to run before domains
     restore_domains                                                            # add domains
     #restore_dns_zones
     restore_mysql                                                              # mysql databases, users and grants

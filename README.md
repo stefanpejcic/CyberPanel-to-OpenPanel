@@ -14,11 +14,9 @@ Currently suported for import:
 │    └─ MySQL databases and users
 ├─ PHP:
 │    └─ PHP versions per domain
-├─ FILES
-└─ ACCOUNT
-    └─ CyberPanel account password
+└─ FILES
 
-***emails, crons, dns, ftp, nodejs/python, postgres are not yet supported***
+***emails, crons, dns, ftp, nodejs/python, postgres are not yet supported, the account gets a random password***
 ```
 
 ## Usage
