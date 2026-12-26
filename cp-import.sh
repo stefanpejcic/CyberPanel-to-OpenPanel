@@ -341,7 +341,9 @@ parse_metadata() {
         grep -oPm1 "(?<=<$tag>)[^<]+" "$META_FILE"
     }
 
-    cyberpanel_username=$(get_xml_value "userName")
+    # the website's system user, as in cPanel. userName is the panel user who owns it, often admin and the same for many websites
+    cyberpanel_username=$(get_xml_value "externalApp")
+    cyberpanel_username="${cyberpanel_username:-$(get_xml_value "userName")}"
     main_domain=$(get_xml_value "masterDomain")
     cyberpanel_email=$(get_xml_value "email")
     php_version=$(get_xml_value "phpSelection")
