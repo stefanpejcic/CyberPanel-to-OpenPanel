@@ -80,6 +80,10 @@ define_data_and_log(){
     local log_dir="/var/log/openpanel/admin/imports"
     mkdir -p $log_dir
     LOG_FILE="$log_dir/${base_name_no_ext}_${timestamp}.log"
+    one_import_per_reseller "$@"
+    # also when the import stops half-way
+    trap on_exit EXIT
+    trap 'exit 143' HUP INT TERM
     echo "Import started, log file: $LOG_FILE"
     main
 }
@@ -91,7 +95,7 @@ command_exists() {
 install_dependencies() {
     log "Checking and installing dependencies..."
     install_needed=false
-    commands=(jq rsync)
+    commands=(jq python3)
 
     [[ "$backup_filename" == *.zip ]] && commands+=(unzip)
     [[ "$backup_filename" == *.tar || "$backup_filename" == *.tar.gz || "$backup_filename" == *.tgz || "$backup_filename" == *.gz ]] && commands+=(tar pigz)
@@ -132,12 +136,14 @@ install_dependencies() {
 }
 
 validate_plan_exists(){
-	opencli plan-list --json | grep -qw "$plan_name" || { log "FATAL ERROR: Plan name '$plan_name' does not exist."; exit 1; }
+	opencli plan-list --json | jq -e --arg name "$plan_name" 'any(.[]; .name == $name)' >/dev/null 2>&1 || { log "FATAL ERROR: Plan name '$plan_name' does not exist."; exit 1; }
 }
 
 # the backup comes from a customer: a link outside public_html/ would make root read or write any file on this server
 remove_unsafe_entries() {
     local removed
+    # first, the commands below would change such a file too
+    check_hard_links "$backup_dir"
     if [ -L "$real_backup_files_path/public_html" ] || [ ! -d "$real_backup_files_path/public_html" ]; then
         log "FATAL ERROR: There is no public_html folder in the backup."
         exit 1
@@ -162,6 +168,208 @@ user_podman() {
 }
 user_mysql() {
     user_podman exec -i "$mysql_type" sh -c 'exec "$(command -v mariadb || command -v mysql)" -uroot "$@"' sh "$@"
+}
+
+# ----------------------------------------------------------------------
+# IMPORTS BY RESELLERS
+
+# OpenAdmin only runs this script for a reseller when it finds this line
+RESELLER_IMPORT=1
+
+fatal() {
+    log "FATAL ERROR: $1"
+    exit 1
+}
+
+# runs on every exit, a reseller can't clean up a half-made account and it would count toward their limits
+on_exit() {
+    local status=$?
+    trap - EXIT ERR
+    # OpenAdmin shows an import as failed by this text
+    if [ "$status" -ne 0 ] && ! grep -q "FATAL ERROR:" "$LOG_FILE"; then
+        log "FATAL ERROR: The import was stopped before it finished."
+    fi
+    if [ -n "$reseller" ] && [ "$account_created" = true ] && [ "$import_done" != true ]; then
+        log "Removing the unfinished account $cyberpanel_username"
+        opencli user-delete "$cyberpanel_username" -y >/dev/null 2>&1 </dev/null || log "WARNING: couldn't remove the account, ask the server administrator to delete it"
+    fi
+    [ -n "$backup_dir" ] && rm -rf "$backup_dir"
+    exit "$status"
+}
+
+# two imports at once would both see the same free space in the reseller's limits
+one_import_per_reseller() {
+    [ -n "$reseller" ] || return 0
+    [[ "$reseller" =~ ^[A-Za-z0-9._-]+$ ]] || { reseller=""; fatal "Invalid reseller name."; }
+    [ "$RESELLER_LOCK" = "$reseller" ] && return 0
+    command_exists flock || fatal "The flock command is missing on this server."
+    # -o so the containers and jobs started by the import don't keep the lock
+    RESELLER_LOCK="$reseller" flock -n -o -E 75 "/run/openpanel-import-$reseller.lock" bash "$0" "$@"
+    local status=$?
+    if [ "$status" -eq 75 ]; then
+        log_paths_are
+        fatal "Another import of yours is still running, try again when it's done."
+    fi
+    exit "$status"
+}
+
+# sets how much the new account can take: its plan or what the reseller has left, whichever is less, 0 is unlimited
+get_reseller_room() {
+    room_kb=0
+    room_inodes=0
+    [ -n "$reseller" ] || return 0
+    local file="/etc/openpanel/openadmin/resellers/$reseller.json" plan gb max used
+    # the saved usage can be hours old
+    opencli files-calculate_resellers_storage >/dev/null 2>&1 </dev/null
+    max=$(jq -r '((.max_disk_blocks // 0) | tonumber? // 0) | floor' "$file" 2>/dev/null)
+    used=$(jq -r '((.current_disk_blocks // 0) | tonumber? // 0) | floor' "$file" 2>/dev/null)
+    [[ "$max" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ ]] || fatal "Couldn't read the limits of reseller $reseller."
+    plan=$(opencli plan-list --json | jq -c --arg name "$plan_name" 'first(.[] | select(.name == $name))')
+    gb=$(jq -r '.disk_limit // empty' <<< "$plan" | grep -oE '^[0-9]+')
+    room_inodes=$(jq -r '.inodes_limit // empty' <<< "$plan" | grep -oE '^[0-9]+')
+    [[ -n "$gb" && -n "$room_inodes" ]] || fatal "Couldn't read the limits of plan '$plan_name'."
+    room_kb=$((gb * 1024000))
+    if [ "$max" -gt 0 ]; then
+        [ "$used" -lt "$max" ] || fatal "You have reached your maximum disk usage."
+        if [ "$room_kb" -eq 0 ] || [ $((max - used)) -lt "$room_kb" ]; then
+            room_kb=$((max - used))
+        fi
+    fi
+}
+
+# prints how many bytes can be unpacked: half of the free space, the same data is written once more later, and never more than the account can take
+unpack_limit() {
+    local limit
+    limit=$(( $(df -B1 --output=avail "$backup_dir" | tail -n 1) / 2 ))
+    if [ "${room_kb:-0}" -gt 0 ] && [ $((room_kb * 1024)) -lt "$limit" ]; then
+        limit=$((room_kb * 1024))
+    fi
+    echo "$limit"
+}
+
+# many small files can use up the inodes long before the space
+check_entry_count() {
+    local count="$1" free
+    free=$(df --output=iavail "$backup_dir" | tail -n 1 | tr -dc '0-9')
+    if [ "${free:-0}" -gt 0 ] && [ "$count" -gt $((free / 2)) ]; then
+        fatal "The backup has $count files, too many for the free inodes on this server."
+    fi
+    if [ "${room_inodes:-0}" -gt 0 ] && [ "$count" -gt "$room_inodes" ]; then
+        fatal "The backup has $count files, more than the plan '$plan_name' allows ($room_inodes)."
+    fi
+}
+
+# a file in the backup that is also linked from outside of it is a file of this server
+check_hard_links() {
+    local outside
+    outside=$(find "$1" -type f -links +1 -printf '%i %n\n' | sort | uniq -c | awk '$1 != $3' | wc -l)
+    [ "$outside" -eq 0 ] || fatal "The backup links to files outside of it."
+}
+
+# the unpacked backup has to fit in what the account can take, before anything is created
+check_reseller_size() {
+    [ "${room_kb:-0}" -gt 0 ] || return 0
+    local size apparent
+    size=$(du -sk "$backup_dir" | cut -f1)
+    apparent=$(du -sk --apparent-size "$backup_dir" | cut -f1)
+    [ "$apparent" -gt "$size" ] && size="$apparent"
+    [ "$size" -le "$room_kb" ] || fatal "The unpacked backup has $((size / 1024)) MB and this account can use $((room_kb / 1024)) MB, by its plan and your disk limit."
+}
+
+# a domain that is already on this server stops a reseller's import before anything is created
+check_backup_domains() {
+    [ -n "$reseller" ] || return 0
+    local domains domain
+    domains=$(LOG_FILE=/dev/null; listing_domains=true; restore_domains 2>/dev/null | sed -n 's/^IMPORT_DOMAIN //p' | sort -u)
+    [ -n "$domains" ] || fatal "No domains found in the backup."
+    while IFS= read -r domain; do
+        opencli domains-whoowns "$domain" 2>/dev/null </dev/null | grep -q "not found in the database." \
+            || fatal "Domain $domain already exists on this server, nothing was imported."
+    done <<< "$domains"
+    log "None of the $(wc -l <<< "$domains") domain(s) in the backup exist on this server yet"
+}
+
+# ----------------------------------------------------------------------
+# THE ACCOUNT'S OWN FOLDERS
+# code from the backup can already run while the import works, so root never writes there: everything is done as the account, or in a folder checked after it's opened
+
+as_account() {
+    local uid gid
+    uid=$(id -u "$cyberpanel_username") && gid=$(id -g "$cyberpanel_username") && [ "$uid" -ge 1000 ] || return 1
+    (cd / && exec env -i PATH="$PATH" HOME="/home/$cyberpanel_username" setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs "$@")
+}
+
+# replaces the content of $1 with stdin
+write_as_account() {
+    as_account sh -c 'cat > "$1"' sh "$1"
+}
+
+# edits file $1 with the rest as sed arguments, without replacing the file since its group matters
+edit_as_account() {
+    as_account sh -c 'f="$1"; shift; new=$(sed "$@" "$f" && echo .) && printf "%s" "${new%.}" > "$f"' sh "$@"
+}
+
+read_env() {
+    as_account sed -n "s/^$1=//p" "/home/$cyberpanel_username/.env" | head -n 1 | tr -d '"[:space:]'
+}
+
+# copies what is in folder $1 to folder $2 of the account, the rest are options for tar
+copy_as_account() {
+    local from="$1" to="$2"
+    shift 2
+    as_account mkdir -p -- "$to" || return 1
+    (set -o pipefail; cd "$from" && find . -mindepth 1 -maxdepth 1 -print0 | tar --sparse "$@" -cf - --null -T - 2>>"$LOG_FILE" | as_account tar -C "$to" -xpf - 2>>"$LOG_FILE")
+}
+
+# moves what is in folder $1 of the backup to folder $2 of the account, by renaming when both are on one disk
+move_to_account() {
+    local from="$1" to="$2"
+    # still in root's own folder, nobody can swap anything under chown and chmod
+    chmod -R g+w "$from"
+    chown -R "$cyberpanel_username:$cyberpanel_username" "$from"
+    as_account mkdir -p -- "$to" || return 1
+    python3 -I - "$from" "$to" 2>/dev/null <<'PY'
+import os, sys
+src, dst = sys.argv[1:3]
+fd = os.open(dst, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+# a link anywhere on the way opened another folder
+if os.readlink("/proc/self/fd/%d" % fd) != os.path.realpath("/home") + dst[len("/home"):]:
+    sys.exit("not a real folder")
+for name in os.listdir(src):
+    try:
+        os.rename(os.path.join(src, name), name, dst_dir_fd=fd)
+    except OSError:
+        pass
+PY
+    # another disk or a folder that is already there
+    [ -z "$(ls -A "$from")" ] || copy_as_account "$from" "$to"
+}
+
+# starts one of the account's services, compose has to run as the account since its files are the account's
+account_compose() {
+    if opencli podman "$cyberpanel_username" --socket >/dev/null 2>&1; then
+        opencli podman "$cyberpanel_username" compose "$@" </dev/null
+    elif [ -z "$reseller" ]; then
+        # OpenPanel before 2.0.36
+        (cd "/home/$cyberpanel_username" && CONTAINER_HOST=unix:///hostfs/run/user/$(id -u "$cyberpanel_username")/podman/podman.sock podman-compose "$@")
+    else
+        return 1
+    fi
+}
+
+# saves a certificate or key where domains-ssl reads it from
+put_ssl_file() {
+    as_account sh -c 'umask 077; rm -f -- "$1"; cat > "$1"' sh "$2" < "$1"
+}
+
+# user-add prints the new password, it has no place in the log
+hide_password() {
+    sed -E 's/(with password:? *)[^ ]+/\1<hidden>/I'
+}
+
+# who started the import, for the account's activity log
+imported_by() {
+    if [ -n "$reseller" ]; then echo "Reseller $reseller"; else echo "Administrator ROOT user"; fi
 }
 
 # END HELPER FUNCTIONS
@@ -189,7 +397,24 @@ check_if_valid_cp_backup() {
         *) log "FATAL ERROR: Unrecognized backup format: $backup_filename"; exit 1 ;;
     esac
 
+    # the other formats are read from the uploaded file more than once, and it could change in between
+    if [ -n "$reseller" ] && [ "$extraction_command" != "tar -xzf" ]; then
+        fatal "Resellers can only import .tar.gz backups."
+    fi
+
     EXTRACTED_SIZE=$((ARCHIVE_SIZE * multiplier))
+}
+
+# CyberPanel can be set to compress the dumps, they are unpacked before the size of the backup is checked
+unpack_dumps() {
+    local sql_file limit
+    for sql_file in "$real_backup_files_path"/*.sql.gz; do
+        [ -f "$sql_file" ] || continue
+        limit=$(unpack_limit)
+        pigz -dc -- "$sql_file" 2>>"$LOG_FILE" | head -c "$((limit + 1))" > "${sql_file%.gz}"
+        [ "$(stat -c %s "${sql_file%.gz}")" -le "$limit" ] || fatal "There isn't enough room for the database dump $(basename "$sql_file")."
+        rm -f "$sql_file"
+    done
 }
 
 # ======================================================================
@@ -202,11 +427,12 @@ prepare_extraction_source() {
         raw_tar_file="${backup_dir}/.raw_extract.tar"
         log "Decompressing archive once to reuse for validation and extraction"
         # the size in the archive can be wrong, and the same data is unpacked next to it once more
-        local limit=$(( AVAILABLE_TMP / 2 ))
+        local limit
+        limit=$(unpack_limit)
         pigz -dc -- "$backup_location" 2>>"$LOG_FILE" | head -c "$((limit + 1))" > "$raw_tar_file"
         local pigz_status=${PIPESTATUS[0]}
         if [ "$(stat -c %s "$raw_tar_file")" -gt "$limit" ]; then
-            log "FATAL ERROR: Not enough disk space, the extracted backup is bigger than $((limit / 1048576)) MB."
+            log "FATAL ERROR: The extracted backup is bigger than $((limit / 1048576)) MB, there isn't enough room for it."
             exit 1
         fi
         if [ "$pigz_status" -ne 0 ]; then
@@ -257,6 +483,7 @@ validate_archive_paths() {
             fi
         done
     done <<< "$entries"
+    check_entry_count "$(wc -l <<< "$entries")"
 }
 
 # ======================================================================
@@ -307,6 +534,11 @@ extract_cyberpanel_backup() {
             log "FATAL ERROR: meta.xml not found, this is not a CyberPanel backup."
             exit 1
         fi
+        # the folder's name comes from the archive and can have any characters
+        if [ "$real_backup_files_path" != "$backup_dir" ]; then
+            mv -T -- "$real_backup_files_path" "$backup_dir/.backup"
+            real_backup_files_path="$backup_dir/.backup"
+        fi
         log "Extracted backup folder: $real_backup_files_path"
     else
         log "FATAL ERROR: Backup extraction failed."
@@ -316,11 +548,12 @@ extract_cyberpanel_backup() {
 }
 
 get_mysql_type() {
-    mysql_type=$(grep '^MYSQL_TYPE=' /home/$cyberpanel_username/.env | cut -d '=' -f2 | tr -d '"')
+    mysql_type=$(read_env MYSQL_TYPE)
+    [[ "$mysql_type" =~ ^[a-z]+$ ]] || mysql_type="mysql"
 }
 
 reload_user_quotas() {
-	nohup bash -c 'opencli user-quota' >/dev/null 2>&1 &
+	nohup bash -c 'opencli user-quota; opencli files-calculate_resellers_storage' >/dev/null 2>&1 &
 	disown
 }
 
@@ -407,24 +640,27 @@ create_new_user() {
     local username="$1"
     local email="$3"
     local plan_name="$4"
-	local reseller_arg=""
+	local reseller_arg=()
 
 	dry_run "Would create user $username${reseller:+ for reseller $reseller} with email $email and plan $plan_name" && return
 
 	if [ -n "$reseller" ]; then
 	    log "Creating openpanel user for reseller $reseller and configuring services.."
-	    reseller_arg="--reseller=$reseller"
+	    reseller_arg=(--reseller="$reseller")
 	else
 	    log "Creating openpanel user and configuring services.."
 	fi
 
-	create_user_command=$(opencli user-add "$cyberpanel_username" generate "$email" "$plan_name" $reseller_arg --no-sentinel 2>&1)
+	create_user_command=$(opencli user-add "$cyberpanel_username" generate "$email" "$plan_name" "${reseller_arg[@]}" --no-sentinel 2>&1)
+    local user_add_status=$?
+    [ "$user_add_status" -eq 0 ] && account_created=true
+
     while IFS= read -r line; do
-        log "$line"
+        log "$(hide_password <<< "$line")"
     done <<< "$create_user_command"
 
-    if echo "$create_user_command" | grep -q "Successfully added user"; then
-        log "WARNING: CyberPanel passwords can't be imported, the account has a random password. Set a new one: opencli user-password $username <new_password>"
+    if [ "$user_add_status" -eq 0 ] && echo "$create_user_command" | grep -q "Successfully added user"; then
+        log "WARNING: CyberPanel passwords can't be imported, the account has a random password. Set a new one for it in OpenAdmin."
     else
         log "FATAL ERROR: User addition failed. Response did not contain the expected success message."
         exit 1
@@ -514,20 +750,15 @@ restore_mysql() {
 	done < "$META_FILE"
 	
 
-	# CyberPanel can be set to compress the dumps
-	for sql_file in "$real_backup_files_path"/*.sql.gz; do
-		[ -f "$sql_file" ] && pigz -dc -- "$sql_file" | head -c "$((AVAILABLE_TMP / 2))" > "${sql_file%.gz}"
-	done
-
 	if compgen -G "$real_backup_files_path/*.sql" > /dev/null; then
 
 		# STEP 1: Start MySQL container
         if [ "$mysql_type" = "mysql" ]; then
             mysql_version="8.0"
-            sed -i 's/^MYSQL_VERSION=.*/MYSQL_VERSION="8.0"/' /home/"$cyberpanel_username"/.env
+            edit_as_account "/home/$cyberpanel_username/.env" 's/^MYSQL_VERSION=.*/MYSQL_VERSION="8.0"/'
         fi
         log "Initializing $mysql_type service for user"
-        cd "/home/$cyberpanel_username/" && CONTAINER_HOST=unix:///hostfs/run/user/$(id -u $cyberpanel_username)/podman/podman.sock podman-compose up -d "$mysql_type" >/dev/null 2>&1
+        account_compose up -d "$mysql_type" >/dev/null 2>&1
 
         # STEP 3: Wait for MySQL to be ready (max 300 seconds)
 		local max_wait=300
@@ -639,14 +870,14 @@ restore_ssl() {
         else
             # domains-ssl only reads the files from the account's /var/www/html/
             name=".cyberpanel-import-ssl-$domain"
-            install -m 600 -o "$username" -g "$username" "$cert_file" "$data_dir/$name.crt"
-            install -m 600 -o "$username" -g "$username" "$key_file" "$data_dir/$name.key"
+            put_ssl_file "$cert_file" "$data_dir/$name.crt"
+            put_ssl_file "$key_file" "$data_dir/$name.key"
             log "Installing custom SSL certificate for $domain (${issuer#issuer=})"
             output=$(opencli domains-ssl "$domain" custom "/var/www/html/$name.crt" "/var/www/html/$name.key" 2>&1)
             while IFS= read -r line; do
                 log "$line"
             done <<< "$output"
-            rm -f "$data_dir/$name.crt" "$data_dir/$name.key"
+            as_account rm -f -- "$data_dir/$name.crt" "$data_dir/$name.key"
             installed=$((installed + 1))
         fi
         rm -f "$cert_file" "$key_file"
@@ -659,10 +890,10 @@ restore_ssl() {
 create_home_mountpoint() {
     dry_run "Would create a symlink from html_data volume to /home/$cyberpanel_username/" && return
     
-sed -i '/^[[:space:]]*volumes:[[:space:]]*$/{
+edit_as_account /home/$cyberpanel_username/docker-compose.yml '/^[[:space:]]*volumes:[[:space:]]*$/{
   N
   /- html_data:\/var\/www\/html\// s|$|\n      - html_data:/home/${CONTEXT}/|
-}' /home/$cyberpanel_username/docker-compose.yml
+}'
 
 }
 
@@ -677,11 +908,7 @@ restore_files() {
     local target="$data_dir"
     # newer backups have the whole home folder in public_html/, older ones only the website
     grep -q "<BackupWholeDir>1<" "$META_FILE" || target="$data_dir/public_html"
-    mkdir -p "$target"
-    (shopt -s dotglob nullglob; mv -- "$real_backup_files_path"/public_html/* "$target"/) || rsync -a "$real_backup_files_path/public_html/" "$target/" || log "WARNING: Some files could not be restored"
-    # same permissions and owner user-add gives the volume
-    chmod -R g+w "$data_dir"
-    chown -R "$cyberpanel_username:$cyberpanel_username" "$data_dir"
+    move_to_account "$real_backup_files_path/public_html" "$target" || log "WARNING: Some files could not be restored"
 }
 
 # ======================================================================
@@ -747,6 +974,9 @@ restore_domains() {
                 log "WARNING: Skipping wildcard domain $domain"
             elif ! valid_domain "$domain"; then
                 log "WARNING: Skipping domain '$domain', the name is not valid"
+            elif [ "$listing_domains" = true ]; then
+                # only the names, for the check before the account is made
+                echo "IMPORT_DOMAIN $domain"
             else
 				[[ "$php" =~ ^[0-9]+\.[0-9]+$ ]] || php=""
 				if [[ "$original_docroot" =~ ^/home/"$main_domain"/[A-Za-z0-9._/-]*$ && "$original_docroot/" != *"/../"* ]]; then
@@ -808,8 +1038,6 @@ run_custom_post_hook() {
 
 create_tmp_dir_and_path() {
     backup_dir=$(mktemp -d /tmp/cyberpanel_import_XXXXXX)
-    # also when the import stops half-way
-    trap 'rm -rf "$backup_dir"' EXIT
     log "Created temporary directory: $backup_dir"
 }
 
@@ -824,6 +1052,7 @@ success_message() {
 
     dry_run "import process for user $cyberpanel_username completed" && return
 
+    import_done=true
     log "SUCCESS: Import for user $cyberpanel_username completed successfully."
 
     nohup opencli sentinel --action=user_create --title="User account '$cyberpanel_username' imported from CyberPanel backup" --message="User account '$cyberpanel_username' has been successfully imported from backup file '$backup_filename'" >/dev/null 2>&1 &
@@ -833,6 +1062,8 @@ success_message() {
 log_paths_are() {
     log "Log file: $LOG_FILE"
     log "PID: $pid"
+    # OpenAdmin shows this log only to this reseller, it looks for the line near the top
+    if [ -n "$reseller" ]; then log "Reseller: $reseller"; fi
 }
 
 start_message() {
@@ -889,7 +1120,7 @@ import_email_accounts_and_data() {
 # ======================================================================
 
 write_import_activity() {
-    echo "$(date '+%Y-%m-%d %H:%M:%S')  $new_ip  Administrator ROOT user imported CyberPanel backup file" > /etc/openpanel/openpanel/core/users/$cyberpanel_username/activity.log
+    echo "$(date '+%Y-%m-%d %H:%M:%S')  $new_ip  $(imported_by) imported CyberPanel backup file" > /etc/openpanel/openpanel/core/users/$cyberpanel_username/activity.log
 }
 
 
@@ -904,6 +1135,7 @@ main() {
     check_if_disk_available                                                    # calculate du needed for extraction
     validate_plan_exists                                                       # check if provided plan exists
     install_dependencies                                                       # install commands we will use for this script
+    get_reseller_room                                                          # how much a reseller's account can take
     
     # STEP 2. EXTRACT
     create_tmp_dir_and_path                                                    # create /tmp/.. dir and set the path
@@ -912,11 +1144,15 @@ main() {
     extract_cyberpanel_backup "$backup_location" "${backup_dir}"               # extract the archive
     remove_unsafe_entries                                                      # no links out of the backup
     parse_metadata                                                             # get data and configurations
+    unpack_dumps                                                               # databases, when they are compressed
     check_if_user_exists                                                       # only after extract we have username!
+    check_reseller_size                                                        # does it fit in the reseller's limits
+    check_backup_domains                                                       # no domains of other accounts
 
     # STEP 3. IMPORT
     create_new_user "$cyberpanel_username" "random" "$cyberpanel_email" "$plan_name"   # create user data and container
-    setquota -u $cyberpanel_username 0 0 0 0 /                                     # set unlimited quota while we do import!
+    # set unlimited quota while we do import, but a reseller's account has to stay in its plan
+    [ -n "$reseller" ] || setquota -u $cyberpanel_username 0 0 0 0 /
     #create_home_mountpoint                                                     # mount /var/www/html/ to /home/USERNAME 
     get_mysql_type                                                             # mysql or mariadb
     restore_files                                                              # homedir
@@ -948,4 +1184,7 @@ main() {
 
 # ======================================================================
 # ENTRYPOINT
-define_data_and_log "$@"
+# only when executed, so the functions can also be sourced without starting an import
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    define_data_and_log "$@"
+fi
